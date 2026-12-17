@@ -1,11 +1,16 @@
+# Pin pnpm so a new major release can't silently break the build
+# (unpinned, pnpm 11+ fails on unapproved dependency build scripts)
+ARG PNPM_VERSION=10.34.9
+
 # ─── Stage 1: Build frontend ─────────────────────────────────────────────────
 FROM node:24-alpine AS build-frontend
 
-RUN npm install -g pnpm
+ARG PNPM_VERSION
+RUN npm install -g pnpm@${PNPM_VERSION}
 
 WORKDIR /app/frontend
 COPY frontend/package.json frontend/pnpm-lock.yaml* ./
-RUN pnpm install
+RUN pnpm install --frozen-lockfile
 
 COPY frontend/ ./
 
@@ -15,11 +20,12 @@ RUN pnpm build
 # ─── Stage 2: Build backend ──────────────────────────────────────────────────
 FROM node:24-alpine AS build-backend
 
-RUN npm install -g pnpm
+ARG PNPM_VERSION
+RUN npm install -g pnpm@${PNPM_VERSION}
 
 WORKDIR /app/backend
 COPY backend/package.json backend/pnpm-lock.yaml* ./
-RUN pnpm install
+RUN pnpm install --frozen-lockfile
 
 COPY backend/ ./
 RUN pnpm build
