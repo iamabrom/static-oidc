@@ -96,31 +96,67 @@ async function refreshTokens(refreshToken: string): Promise<{ accessToken: strin
   }
 }
 
+// Browsers silently drop any cookie whose name + value exceeds 4096 chars.
+// IdP tokens (e.g. Cognito with acr/amr claims) can push the session past that,
+// so the session is split across numbered chunk cookies: <name>.0, <name>.1, ...
+const CHUNK_SIZE = 3800;
+const COOKIE_OPTIONS = {
+  httpOnly: true,
+  secure: COOKIE_SECURE,
+  sameSite: 'strict' as const,
+  path: '/',
+  // No explicit maxAge — session cookie, cleared when browser closes
+  // unless refreshed by silent renewal
+};
+
+function chunkName(i: number): string {
+  return `${COOKIE_NAME}.${i}`;
+}
+
 function parseCookie(cookieValue: string): CookiePayload | null {
   try {
+    // Node's base64 decoder accepts both base64url and legacy standard base64
     return JSON.parse(Buffer.from(cookieValue, 'base64').toString('utf-8'));
   } catch {
     return null;
   }
 }
 
+// base64url avoids '+', '/' and '=', which would be percent-encoded (tripling their size)
 function serializeCookie(data: CookiePayload): string {
-  return Buffer.from(JSON.stringify(data)).toString('base64');
+  return Buffer.from(JSON.stringify(data)).toString('base64url');
+}
+
+// Reassemble the session from chunk cookies; falls back to the legacy single cookie
+function readSessionCookie(req: Request): string | undefined {
+  const cookies: Record<string, string> = req.cookies ?? {};
+  if (cookies[chunkName(0)] === undefined) return cookies[COOKIE_NAME];
+  let value = '';
+  for (let i = 0; cookies[chunkName(i)] !== undefined; i++) value += cookies[chunkName(i)];
+  return value;
+}
+
+// Clear every session cookie the browser sent us, starting at chunk index `from`
+function clearStaleChunks(res: Response, from: number): void {
+  const cookies: Record<string, string> = res.req?.cookies ?? {};
+  for (let i = from; cookies[chunkName(i)] !== undefined; i++) {
+    res.clearCookie(chunkName(i), COOKIE_OPTIONS);
+  }
+  if (cookies[COOKIE_NAME] !== undefined) res.clearCookie(COOKIE_NAME, COOKIE_OPTIONS);
 }
 
 export function setCookieOnResponse(res: Response, data: CookiePayload): void {
-  res.cookie(COOKIE_NAME, serializeCookie(data), {
-    httpOnly: true,
-    secure: COOKIE_SECURE,
-    sameSite: 'strict',
-    path: '/',
-    // No explicit maxAge — session cookie, cleared when browser closes
-    // unless refreshed by silent renewal
-  });
+  const value = serializeCookie(data);
+  const count = Math.ceil(value.length / CHUNK_SIZE);
+  for (let i = 0; i < count; i++) {
+    res.cookie(chunkName(i), value.slice(i * CHUNK_SIZE, (i + 1) * CHUNK_SIZE), COOKIE_OPTIONS);
+  }
+  // A previous, larger session may have left extra chunks behind
+  clearStaleChunks(res, count);
 }
 
 export function clearCookieOnResponse(res: Response): void {
-  res.clearCookie(COOKIE_NAME, { httpOnly: true, secure: COOKIE_SECURE, sameSite: 'strict', path: '/' });
+  clearStaleChunks(res, 0);
 }
 
 function hasAdminGroup(payload: JWTPayload): boolean {
@@ -135,7 +171,7 @@ async function resolveToken(
   req: AuthenticatedRequest,
   res: Response
 ): Promise<boolean> {
-  const cookieValue = req.cookies?.[COOKIE_NAME];
+  const cookieValue = readSessionCookie(req);
 
   if (!cookieValue) {
     res.status(401).json({ error: 'Unauthenticated' });
